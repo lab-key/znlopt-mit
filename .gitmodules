@@ -1,0 +1,4 @@
+[submodule "libs/upstream/nlopt-mit"]
+	path = libs/upstream/nlopt-mit
+	url = https://github.com/lab-key/nlopt-mit/
+	branch = znlopt
