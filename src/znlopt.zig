@@ -8,7 +8,6 @@ pub const Error = error{
     OutOfMemory,
     RoundoffLimited,
     ForcedStop,
-    SetMinObjectiveFailed,
 };
 
 pub const Algorithm = enum {
@@ -147,11 +146,25 @@ pub const Result = enum {
             else => unreachable,
         };
     }
+    
+    pub fn isSuccess(self: Result) bool {
+        return switch (self) {
+            .Success, .StopvalReached, .FtolReached, .XtolReached, .MaxevalReached, .MaxtimeReached => true,
+            else => false,
+        };
+    }
+};
+
+pub const OptimizeResult = struct {
+    x: []f64,
+    value: f64,
+    result: Result,
 };
 
 pub const Opt = struct {
     ctx: c.nlopt_opt,
     allocator: std.mem.Allocator,
+    n: u32,
 
     pub fn init(allocator: std.mem.Allocator, algorithm: Algorithm, n: u32) !*Opt {
         const opt = try allocator.create(Opt);
@@ -160,6 +173,7 @@ pub const Opt = struct {
             return error.OutOfMemory;
         };
         opt.allocator = allocator;
+        opt.n = n;
         return opt;
     }
 
@@ -168,38 +182,133 @@ pub const Opt = struct {
         self.allocator.destroy(self);
     }
 
+    // Objective functions
     pub fn setMinObjective(self: *Opt, comptime F: type, context: *F, func: fn(ctx: *F, x: []const f64, grad: ?[]f64) f64) !void {
         const trampoline = struct {
-            fn c_callback(n: c.nlopt_algorithm, x: [*c]const f64, grad: [*c]f64, data: ?*anyopaque) callconv(.c) f64 {
+            fn c_callback(n: c_uint, x: [*c]const f64, grad: [*c]f64, data: ?*anyopaque) callconv(.c) f64 {
                 const x_slice = x[0..n];
                 var grad_slice: ?[]f64 = null;
                 if (grad != null) {
                     grad_slice = grad[0..n];
                 }
-                const typed_context: *F = @ptrFromInt(@intFromPtr(data.?));
+                const typed_context: *F = @ptrCast(@alignCast(data.?));
                 return func(typed_context, x_slice, grad_slice);
             }
         }.c_callback;
 
-        if (c.nlopt_set_min_objective(self.ctx, trampoline, context) != c.NLOPT_SUCCESS) {
+        if (c.nlopt_set_min_objective(self.ctx, trampoline, context) != 0) {
             return error.SetMinObjectiveFailed;
         }
     }
 
+    pub fn setMaxObjective(self: *Opt, comptime F: type, context: *F, 
+        func: fn (ctx: *F, x: []const f64, grad: ?[]f64) f64) !void {
+        const Trampoline = struct {
+            fn callback(n: c_uint, x: [*c]const f64, grad: [*c]f64, data: ?*anyopaque) callconv(.c) f64 {
+                const x_slice = x[0..n];
+                const grad_slice: ?[]f64 = if (grad) |g| g[0..n] else null;
+                const typed_context: *F = @ptrCast(@alignCast(data.?));
+                return func(typed_context, x_slice, grad_slice);
+            }
+        };
+        
+        const res = Result.fromC(c.nlopt_set_max_objective(self.ctx, Trampoline.callback, context));
+        if (res != .Success) return res.toError();
+    }
+
+    // Bounds
     pub fn setLowerBounds(self: *Opt, lb: []const f64) !void {
+        std.debug.assert(lb.len == self.n);
         const res = Result.fromC(c.nlopt_set_lower_bounds(self.ctx, lb.ptr));
         if (res != .Success) return res.toError();
     }
 
     pub fn setUpperBounds(self: *Opt, ub: []const f64) !void {
+        std.debug.assert(ub.len == self.n);
         const res = Result.fromC(c.nlopt_set_upper_bounds(self.ctx, ub.ptr));
         if (res != .Success) return res.toError();
     }
 
-    pub fn addInequalityConstraint(self: *Opt, fc: c.nlopt_func, fc_data: ?*anyopaque, tol: f64) !void {
-        if (c.nlopt_add_inequality_constraint(self.ctx, fc, fc_data, tol) != c.NLOPT_SUCCESS) {
-            return error.InvalidArgs;
-        }
+    pub fn setLowerBounds1(self: *Opt, lb: f64) !void {
+        const res = Result.fromC(c.nlopt_set_lower_bounds1(self.ctx, lb));
+        if (res != .Success) return res.toError();
+    }
+
+    pub fn setUpperBounds1(self: *Opt, ub: f64) !void {
+        const res = Result.fromC(c.nlopt_set_upper_bounds1(self.ctx, ub));
+        if (res != .Success) return res.toError();
+    }
+
+    pub fn getLowerBounds(self: *Opt, lb: []f64) !void {
+        std.debug.assert(lb.len == self.n);
+        const res = Result.fromC(c.nlopt_get_lower_bounds(self.ctx, lb.ptr));
+        if (res != .Success) return res.toError();
+    }
+
+    pub fn getUpperBounds(self: *Opt, ub: []f64) !void {
+        std.debug.assert(ub.len == self.n);
+        const res = Result.fromC(c.nlopt_get_upper_bounds(self.ctx, ub.ptr));
+        if (res != .Success) return res.toError();
+    }
+
+    // Constraints
+    pub fn removeInequalityConstraints(self: *Opt) !void {
+        const res = Result.fromC(c.nlopt_remove_inequality_constraints(self.ctx));
+        if (res != .Success) return res.toError();
+    }
+
+    pub fn addInequalityConstraint(self: *Opt, comptime F: type, context: *F,
+        func: fn (ctx: *F, x: []const f64, grad: ?[]f64) f64, tol: f64) !void {
+        const Trampoline = struct {
+            fn callback(n: c_uint, x: [*c]const f64, grad: [*c]f64, data: ?*anyopaque) callconv(.c) f64 {
+                const x_slice = x[0..n];
+                const grad_slice: ?[]f64 = if (grad) |g| g[0..n] else null;
+                const typed_context: *F = @ptrCast(@alignCast(data.?));
+                return func(typed_context, x_slice, grad_slice);
+            }
+        };
+        
+        const res = Result.fromC(c.nlopt_add_inequality_constraint(self.ctx, Trampoline.callback, context, tol));
+        if (res != .Success) return res.toError();
+    }
+
+    pub fn removeEqualityConstraints(self: *Opt) !void {
+        const res = Result.fromC(c.nlopt_remove_equality_constraints(self.ctx));
+        if (res != .Success) return res.toError();
+    }
+
+    pub fn addEqualityConstraint(self: *Opt, comptime F: type, context: *F,
+        func: fn (ctx: *F, x: []const f64, grad: ?[]f64) f64, tol: f64) !void {
+        const Trampoline = struct {
+            fn callback(n: c_uint, x: [*c]const f64, grad: [*c]f64, data: ?*anyopaque) callconv(.c) f64 {
+                const x_slice = x[0..n];
+                const grad_slice: ?[]f64 = if (grad) |g| g[0..n] else null;
+                const typed_context: *F = @ptrCast(@alignCast(data.?));
+                return func(typed_context, x_slice, grad_slice);
+            }
+        };
+        
+        const res = Result.fromC(c.nlopt_add_equality_constraint(self.ctx, Trampoline.callback, context, tol));
+        if (res != .Success) return res.toError();
+    }
+
+    // Stopping criteria
+    pub fn setStopval(self: *Opt, stopval: f64) !void {
+        const res = Result.fromC(c.nlopt_set_stopval(self.ctx, stopval));
+        if (res != .Success) return res.toError();
+    }
+
+    pub fn getStopval(self: *Opt) f64 {
+        return c.nlopt_get_stopval(self.ctx);
+    }
+
+    pub fn setFtolRel(self: *Opt, tol: f64) !void {
+        const res = Result.fromC(c.nlopt_set_ftol_rel(self.ctx, tol));
+        if (res != .Success) return res.toError();
+    }
+
+    pub fn getFtolRel(self: *Opt) f64 {
+        return c.nlopt_get_ftol_rel(self.ctx);
     }
 
     pub fn setFtolAbs(self: *Opt, tol: f64) !void {
@@ -207,17 +316,162 @@ pub const Opt = struct {
         if (res != .Success) return res.toError();
     }
 
+    pub fn getFtolAbs(self: *Opt) f64 {
+        return c.nlopt_get_ftol_abs(self.ctx);
+    }
+
     pub fn setXtolRel(self: *Opt, tol: f64) !void {
         const res = Result.fromC(c.nlopt_set_xtol_rel(self.ctx, tol));
         if (res != .Success) return res.toError();
     }
 
-    pub fn optimize(self: *Opt, x: []f64) !f64 {
+    pub fn getXtolRel(self: *Opt) f64 {
+        return c.nlopt_get_xtol_rel(self.ctx);
+    }
+
+    pub fn setXtolAbs(self: *Opt, tol: []const f64) !void {
+        std.debug.assert(tol.len == self.n);
+        const res = Result.fromC(c.nlopt_set_xtol_abs(self.ctx, tol.ptr));
+        if (res != .Success) return res.toError();
+    }
+
+    pub fn setXtolAbs1(self: *Opt, tol: f64) !void {
+        const res = Result.fromC(c.nlopt_set_xtol_abs1(self.ctx, tol));
+        if (res != .Success) return res.toError();
+    }
+
+    pub fn getXtolAbs(self: *Opt, tol: []f64) !void {
+        std.debug.assert(tol.len == self.n);
+        const res = Result.fromC(c.nlopt_get_xtol_abs(self.ctx, tol.ptr));
+        if (res != .Success) return res.toError();
+    }
+
+    pub fn setMaxeval(self: *Opt, maxeval: c_int) !void {
+        const res = Result.fromC(c.nlopt_set_maxeval(self.ctx, maxeval));
+        if (res != .Success) return res.toError();
+    }
+
+    pub fn getMaxeval(self: *Opt) c_int {
+        return c.nlopt_get_maxeval(self.ctx);
+    }
+
+    pub fn getNumevals(self: *Opt) c_int {
+        return c.nlopt_get_numevals(self.ctx);
+    }
+
+    pub fn setMaxtime(self: *Opt, maxtime: f64) !void {
+        const res = Result.fromC(c.nlopt_set_maxtime(self.ctx, maxtime));
+        if (res != .Success) return res.toError();
+    }
+
+    pub fn getMaxtime(self: *Opt) f64 {
+        return c.nlopt_get_maxtime(self.ctx);
+    }
+
+    pub fn forceStop(self: *Opt) !void {
+        const res = Result.fromC(c.nlopt_force_stop(self.ctx));
+        if (res != .Success) return res.toError();
+    }
+
+    pub fn setForceStop(self: *Opt, val: c_int) !void {
+        const res = Result.fromC(c.nlopt_set_force_stop(self.ctx, val));
+        if (res != .Success) return res.toError();
+    }
+
+    pub fn getForceStop(self: *Opt) c_int {
+        return c.nlopt_get_force_stop(self.ctx);
+    }
+
+    // Algorithm-specific parameters
+    pub fn setLocalOptimizer(self: *Opt, local_opt: *const Opt) !void {
+        const res = Result.fromC(c.nlopt_set_local_optimizer(self.ctx, local_opt.ctx));
+        if (res != .Success) return res.toError();
+    }
+
+    pub fn setPopulation(self: *Opt, pop: c_uint) !void {
+        const res = Result.fromC(c.nlopt_set_population(self.ctx, pop));
+        if (res != .Success) return res.toError();
+    }
+
+    pub fn getPopulation(self: *Opt) c_uint {
+        return c.nlopt_get_population(self.ctx);
+    }
+
+    pub fn setVectorStorage(self: *Opt, dim: c_uint) !void {
+        const res = Result.fromC(c.nlopt_set_vector_storage(self.ctx, dim));
+        if (res != .Success) return res.toError();
+    }
+
+    pub fn getVectorStorage(self: *Opt) c_uint {
+        return c.nlopt_get_vector_storage(self.ctx);
+    }
+
+    pub fn setInitialStep(self: *Opt, dx: []const f64) !void {
+        std.debug.assert(dx.len == self.n);
+        const res = Result.fromC(c.nlopt_set_initial_step(self.ctx, dx.ptr));
+        if (res != .Success) return res.toError();
+    }
+
+    pub fn setInitialStep1(self: *Opt, dx: f64) !void {
+        const res = Result.fromC(c.nlopt_set_initial_step1(self.ctx, dx));
+        if (res != .Success) return res.toError();
+    }
+
+    pub fn getInitialStep(self: *Opt, x: []const f64, dx: []f64) !void {
+        std.debug.assert(x.len == self.n);
+        std.debug.assert(dx.len == self.n);
+        const res = Result.fromC(c.nlopt_get_initial_step(self.ctx, x.ptr, dx.ptr));
+        if (res != .Success) return res.toError();
+    }
+
+    // Query functions
+    pub fn getAlgorithm(self: *Opt) c.nlopt_algorithm {
+        return c.nlopt_get_algorithm(self.ctx);
+    }
+
+    pub fn getDimension(self: *Opt) c_uint {
+        return c.nlopt_get_dimension(self.ctx);
+    }
+
+    pub fn getErrmsg(self: *Opt) ?[*:0]const u8 {
+        return c.nlopt_get_errmsg(self.ctx);
+    }
+
+    // Main optimization function
+    pub fn optimize(self: *Opt, x: []f64) !OptimizeResult {
+        std.debug.assert(x.len == self.n);
         var opt_f: f64 = undefined;
         const res = Result.fromC(c.nlopt_optimize(self.ctx, x.ptr, &opt_f));
-        if (res != .Success and res != .StopvalReached and res != .FtolReached and res != .XtolReached and res != .MaxevalReached and res != .MaxtimeReached) {
+        
+        if (!res.isSuccess()) {
             return res.toError();
         }
-        return opt_f;
+        
+        return OptimizeResult{
+            .x = x,
+            .value = opt_f,
+            .result = res,
+        };
     }
 };
+
+// Utility functions
+pub fn algorithmName(a: Algorithm) [*:0]const u8 {
+    return c.nlopt_algorithm_name(a.toC());
+}
+
+pub fn version() struct { major: c_int, minor: c_int, bugfix: c_int } {
+    var major: c_int = undefined;
+    var minor: c_int = undefined;
+    var bugfix: c_int = undefined;
+    c.nlopt_version(&major, &minor, &bugfix);
+    return .{ .major = major, .minor = minor, .bugfix = bugfix };
+}
+
+pub fn srand(seed: c_ulong) void {
+    c.nlopt_srand(seed);
+}
+
+pub fn srandTime() void {
+    c.nlopt_srand_time();
+}

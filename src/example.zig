@@ -31,7 +31,7 @@ pub fn main() !void {
     try opt.setLowerBounds(&lb);
 
     var x = [_]f64{ 0.0, 0.0 };
-    const min_f = try opt.optimize(&x);
+    const result = try opt.optimize(&x);
 
-    std.debug.print("found minimum at f({d}, {d}) = {d}\n", .{ x[0], x[1], min_f });
+    std.debug.print("found minimum at f({d}, {d}) = {d}\n", .{ x[0], x[1], result.value });
 }
